@@ -5,6 +5,8 @@ decompile of the DLL and the original's files. Nothing of the original is shippe
 from the installed original (the required Workshop item, or the code-less mod named `TheForceAwakening`), which must also be enabled for its
 records (holocrons, contract, masters, dialogue, the Grey One start) and particle scripts.
 
+Requires MeitouClient 0.60.0 or later and its native Meitou interface. The original Workshop item is still required for the mod's data and assets.
+
 - **Paths:** Jedi, Sith, Grey Jedi and Bounty Hunter. A pathless player character carrying a class item (Jedi/Sith/Grey Holocron, Hunter's
   Contract) learns its path at once; the item is kept. One path per character; Renounce in the grimoire (click twice within 5 s) frees it.
   One side per squad: a Jedi is refused while a Sith walks in the squad and the reverse (Mod settings lifts it). The Grey One start is born
@@ -13,11 +15,12 @@ records (holocrons, contract, masters, dialogue, the Grey One start) and particl
   their power; Wisdom raises Concentration. Both train as skills are used.
 - **Pools:** Concentration (Jedi, Grey Jedi) refills by itself; Fury (Sith) fills from blows given and taken and drains to its floor out of a
   fight; Focus (Hunter) refills by itself.
-- **Bar and cast mode:** a five-slot bar above the HUD for the HUD's character (click a slot), G toggles skill mode (1-5 use the slots; out of
-  it they select squads as usual). A skill on the caster goes at once; a target or point skill waits for the next left click in the world
+- **Bar and cast mode:** a compact five-slot draggable native Meitou window for the HUD's character (click a slot). Move it by its header. The G button toggles skill mode:
+  normally 1-5 select squad members; while skill mode is on, 1-5 cast the bar's skills. A skill on the caster goes at once; a target or point skill waits for the next left click in the world
   (Esc cancels).
-- **Grimoire (Ctrl+Shift+F, or the bar's button):** the path and pool, the two specializations and their three passives, the bar slots (pick a slot, then
+- **Grimoire (Ctrl+Shift+F, or the bar's button):** a native Meitou window with the path and pool, the two specializations and their three passives, the bar slots (pick a slot, then
   a skill), every skill with its level, cost, cooldown and the auto-cast tick (ticked bar skills are used by themselves in a fight).
+  Both windows can be moved by their headers, and their text uses contrasting theme inks.
 - **The 21 skill kinds:** Force Push (cone: thrown back and knocked down), Force Wave (all round), Force Leap (leap onto the target; the
   landing knocks down those near), Command (a Force roll; on success the target forgets its hostility to your faction for 2 minutes; hurting it
   breaks it), Deflect (6 s: shots that hit go back at the shooter), Force Heal (caster and nearby allies, preserving health above the current cap), Mind Trick (4 s: the target forgets

@@ -55,6 +55,7 @@ public sealed class ForceAwakeningMod : IMod, IModDataPhase
 
         var ui = new ForceUi(this, context);
         context.AddUi(ui);
+        ui.RegisterNative(context.MeitouUi);
         context.AddFrame(ui.Frame);
         context.AddKeyAction("skill-mode", "Force: skill mode", ui.ToggleMode, Key.G);
         ui.BookKey = context.AddKeyAction("grimoire", "Force: grimoire", ui.ToggleGrimoire, Binding.Of(Key.F).With(KeyModifiers.Ctrl | KeyModifiers.Shift));

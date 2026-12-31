@@ -1,29 +1,27 @@
-using System.Globalization;
 using System.Numerics;
+using Meitou.Data.Ui;
 using Meitou.Game.Host.Input;
 using Meitou.Game.Ui;
+using Meitou.Game.Ui.Hud;
 using Meitou.Modding;
 using Meitou.Simulation;
 
 namespace Meitou.ForceAwakening;
 
 /// <summary>
-/// The skill bar (above the HUD, <c>hud_bottom</c> pixels from the screen's foot), skill mode (G: 1-5 use the bar, otherwise they select squads),
-/// the click-a-target cast (a target skill waits for the next left click in the world, <see cref="ClickPatch"/>; Esc cancels) and the grimoire
-/// (Ctrl+Shift+F): the path, its specializations and passives, the five bar slots, every skill of the path with its auto-cast tick, Renounce. Host thread.
+/// The native Meitou skill-bar dock and grimoire window, skill mode (G: 1-5 use the bar, otherwise they select squads), and the click-a-target
+/// cast (a target skill waits for the next left click in the world, <see cref="ClickPatch"/>; Esc cancels). Host thread.
 /// </summary>
-sealed class ForceUi(ForceAwakeningMod mod, ModContext context) : IUiExtension
+sealed partial class ForceUi(ForceAwakeningMod mod, ModContext context) : IUiExtension
 {
     internal ModKeyAction? BookKey { get; set; }
 
-    const float SlotWidth = 118, Line = 22;
+    const float MaxBarWidth = 560, BarHeight = 80, SlotHeight = 44, Gap = 4, Pad = 6;
+    const float GrimoireWidth = 640, GrimoireHeight = 560, GrimoireRowHeight = 26, GrimoireGap = 4, GrimoirePad = 8;
+    const string BarPanel = "bar-panel", GrimoirePanel = "grimoire";
 
-    readonly record struct Styles(string Panel, string Text, string Dim, string Button, string Lit);
-
-    Styles _styles;
-    string _faction = "", _slot = "", _grimoire = "", _pick = "", _place = "", _auto = "", _tree = "", _renounce = "", _close = "";
-
-    bool _mode, _open;
+    bool _mode;
+    bool _legacyOpen, _hudHidden;
     int _grimSlot;
     long _renounceAsk;
     string? _notice;
@@ -42,35 +40,20 @@ sealed class ForceUi(ForceAwakeningMod mod, ModContext context) : IUiExtension
 
     public void Register(UiRegistration registration)
     {
-        var ink = new Vector4(.91f, .86f, .74f, 1);
-        var pad = new Meitou.Data.Ui.UiInsets(6, 1, 6, 1);
-        _styles = new(
-            registration.RegisterStyle("panel", new() { Background = new(.08f, .07f, .09f, .92f), Text = ink }),
-            registration.RegisterStyle("text", new() { Text = ink, TextPadding = pad }),
-            registration.RegisterStyle("dim", new() { Text = new(.62f, .60f, .55f, 1), TextPadding = pad }),
-            registration.RegisterStyle("button", new()
-            {
-                Background = new(.18f, .15f, .20f, .95f), Hover = new(.30f, .24f, .34f, 1), Disabled = new(.12f, .11f, .13f, .8f), TextPadding = pad,
-                TextAlign = "Center",
-            }),
-            registration.RegisterStyle("lit", new()
-            {
-                Background = new(.25f, .35f, .55f, .95f), Hover = new(.33f, .45f, .68f, 1), TextPadding = pad, TextAlign = "Center",
-            }));
-        _slot = registration.RegisterAction("slot", c => Use(int.Parse(c.Argument, CultureInfo.InvariantCulture)));
-        _grimoire = registration.RegisterAction("grimoire", _ => _open = !_open);
-        _close = registration.RegisterAction("close", _ => _open = false);
-        _pick = registration.RegisterAction("pick", c => _grimSlot = int.Parse(c.Argument, CultureInfo.InvariantCulture));
-        _place = registration.RegisterAction("place", c => Send(id => new BarOrder(id, _grimSlot, Number(c.Argument)) { Tick = context.Tick }));
-        _auto = registration.RegisterAction("auto", c => Auto(c.Argument));
-        _tree = registration.RegisterAction("tree", c => Send(id => new TreeOrder(id, Number(c.Argument)) { Tick = context.Tick }));
-        _renounce = registration.RegisterAction("renounce", _ => Renounce());
-        _faction = registration.RegisterAction("faction", _ => Send(id => new BrainwashFactionOrder(id) { Tick = context.Tick }));
+        RegisterLegacy(registration);
         registration.AddKeyInput(Key);
-        registration.Contribute(UiSlots.Overlay, Build, order: 57);
     }
 
-    static int Number(string text) => int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out int n) ? n : 0;
+    /// <summary>Registers the two native Meitou widgets; the old overlay is not drawn in the native HUD.</summary>
+    internal void RegisterNative(MeitouUiApi api)
+    {
+        // Native panels provide header dragging in normal play. The extra 38 logical units are the panel's header and gap.
+        api.AddPanel(BarPanel, new MeitouPanelOptions("Force Awakening", Width: MaxBarWidth, Height: BarHeight + 38,
+            Draggable: true, Closable: false), DrawBar);
+
+        api.AddPanel(GrimoirePanel, new MeitouPanelOptions("Grimoire", Width: GrimoireWidth, Height: GrimoireHeight,
+            Draggable: true, Closable: true), DrawGrimoire);
+    }
 
     #region Input
 
@@ -80,23 +63,59 @@ sealed class ForceUi(ForceAwakeningMod mod, ModContext context) : IUiExtension
         _hovered = frame.Hovered;
         if (_notice is { } notice) frame.Notify(notice);
         _notice = null;
+        _hudHidden = HudHidden(frame);
+
+        // Native docks follow HudComposer.DocksHidden. A floating panel is drawn in the overlay layer, so close it with the same HUD.
+        if (_hudHidden && GrimoireOpen) SetGrimoire(false);
+        UpdateBarPanel();
     }
 
-    public void ToggleMode(ModKeyContext key)
+    void UpdateBarPanel()
+    {
+        if (!context.MeitouUi.Active) return;
+
+        bool shouldShow = !_hudHidden && !GrimoireOpen && View() is not null;
+        bool isOpen = context.Interface.IsWindowOpen(BarPanel);
+        if (shouldShow && !isOpen) context.Interface.OpenWindow(BarPanel);
+        else if (!shouldShow && isOpen) context.Interface.CloseWindow(BarPanel);
+    }
+
+    static bool HudHidden(ModFrame frame) => !frame.UiVisible || frame.TitleOpen || frame.DialogueOpen || frame.BuildModeActive || frame.ModalOpen;
+
+    public void ToggleMode(ModKeyContext key) => ToggleMode();
+
+    void ToggleMode()
     {
         _mode = !_mode;
         if (!_mode) _armed = (CharacterId.None, -1);
         _notice = ForceTexts.T(_mode ? "ST_MODE_ON" : "ST_MODE_OFF");
     }
 
-    public void ToggleGrimoire(ModKeyContext key) => _open = !_open;
+    public void ToggleGrimoire(ModKeyContext key) => ToggleGrimoire();
+
+    void ToggleGrimoire() => SetGrimoire(!GrimoireOpen);
+
+    void SetGrimoire(bool open)
+    {
+        if (!context.MeitouUi.Active)
+        {
+            _legacyOpen = open;
+            return;
+        }
+
+        if (open) context.Interface.CloseWindow(BarPanel);
+        if (open) context.Interface.OpenWindow(GrimoirePanel);
+        else context.Interface.CloseWindow(GrimoirePanel);
+    }
+
+    bool GrimoireOpen => context.MeitouUi.Active ? context.Interface.IsWindowOpen(GrimoirePanel) : _legacyOpen;
 
     /// <summary>Esc cancels an armed cast; in skill mode 1-5 use the bar (the keys are taken, so they do not select squads).</summary>
     bool Key(UiKeyInput input)
     {
-        if (input.Cancel && _open && !Armed)
+        if (input.Cancel && GrimoireOpen && !Armed)
         {
-            _open = false;
+            SetGrimoire(false);
             return true;
         }
 
@@ -142,16 +161,8 @@ sealed class ForceUi(ForceAwakeningMod mod, ModContext context) : IUiExtension
         Enqueue(new CastOrder(caster, slot, target ?? CharacterId.None, point) { Tick = context.Tick });
     }
 
-    void Auto(string argument)
+    void Renounce(BarView view)
     {
-        int spell = Number(argument);
-        if (View() is { } view) Enqueue(new AutoOrder(view.Id, spell, !view.Auto.Contains(spell)) { Tick = context.Tick });
-    }
-
-    void Renounce()
-    {
-        if (View() is not { } view) return;
-
         long now = Environment.TickCount64;
         if (now - _renounceAsk > 5000)
         {
@@ -164,28 +175,235 @@ sealed class ForceUi(ForceAwakeningMod mod, ModContext context) : IUiExtension
         Enqueue(new RenounceOrder(view.Id) { Tick = context.Tick });
     }
 
-    void Send(Func<CharacterId, SimCommand> order)
-    {
-        if (View() is { } view) Enqueue(order(view.Id));
-    }
-
     void Enqueue(SimCommand command) => context.Enqueue(command);
 
-    BarView? View() => _shown is { } id && ForceAwakeningMod.Running?.Bars.GetValueOrDefault(id) is { } view ? view : null;
+    BarView? View() => View(_shown);
+
+    BarView? View(CharacterId? id) => id is { } value && ForceAwakeningMod.Running?.Bars.GetValueOrDefault(value) is { } view ? view : null;
 
     #endregion
 
-    #region Layout
+    #region Native bar
 
-    UiNode Build(UiFrameContext frame)
+    void DrawBar(MeitouHudContext ctx, IMeitouCanvas ui, UiRect rect)
     {
-        var root = new UiNode("force") { Placement = UiPlacement.Fill, Pickable = false };
-        if (View() is not { } view) return root;
+        if (GrimoireOpen || View(ctx.Lead?.Id) is not { } view) return;
 
-        if (_open) root.Children.Add(Grimoire(frame, view));
-        else root.Children.Add(Bar(frame, view));
-        return root;
+        float s = ui.Scale, pad = Pad * s, gap = Gap * s;
+        float x = rect.X + pad, y = rect.Y + pad;
+        string head = $"{view.Name}  -  {PoolLine(view)}";
+        float modeWidth = 118 * s, modeGap = 4 * s;
+        ui.Text(ui.FitText(head, rect.Width - 2 * pad - modeWidth - modeGap, 12), x, y, 12, ui.Tokens.PaperLight);
+        var modeButton = new UiRect(rect.X + rect.Width - pad - modeWidth, rect.Y, modeWidth, 18 * s);
+        if (Button(ui, "mode", modeButton, "", selected: _mode, tooltip: ForceTexts.T("HUD_MODE", "G"))) ToggleMode();
+
+        var modeColour = _mode ? ui.Tokens.Good : ui.Tokens.Brass;
+        modeColour.W = .9f;
+        ui.Fill(modeButton, modeColour, radius: 4, border: modeColour, borderWidth: 1);
+        string modeText = ui.FitText($"On/Off (G): {(_mode ? "ON" : "OFF")}", modeButton.Width - 4 * ui.Scale, 10);
+        float modeTextWidth = ui.MeasureText(modeText, 10);
+        ui.Text(modeText, modeButton.X + MathF.Max(2 * ui.Scale, (modeButton.Width - modeTextWidth) / 2), modeButton.Y + 4 * ui.Scale, 10,
+            ContrastInk(modeColour, ui.Tokens.Secondary, ui.Tokens.PaperLight));
+
+        y += 18 * s + gap;
+        int count = view.Slots.Count + 1;
+        float slotWidth = MathF.Max(1, (rect.Width - 2 * pad - (count - 1) * gap) / count);
+        for (int i = 0; i < view.Slots.Count; i++)
+            DrawSlot(ui, view, i, new UiRect(x + i * (slotWidth + gap), y, slotWidth, SlotHeight * s));
+
+        DrawBook(ui, new UiRect(x + (count - 1) * (slotWidth + gap), y, slotWidth, SlotHeight * s));
     }
+
+    void DrawSlot(IMeitouCanvas ui, BarView view, int i, UiRect rect)
+    {
+        var slot = view.Slots[i];
+        bool lit = _armed.Slot == i && _armed.Caster == view.Id;
+        float s = ui.Scale, pad = 4 * s;
+        if (slot.Spell is not { } spell)
+        {
+            ui.Button($"slot-{i}", rect, "", disabled: true);
+            ui.Text(HotkeyLabel(i), rect.X + pad, rect.Y + 3 * s, 9, ui.Tokens.Main);
+            ui.Text(ui.FitText(ForceTexts.T("GRIM_EMPTY"), rect.Width - 2 * pad, 11), rect.X + pad, rect.Y + 19 * s, 11,
+                ui.Tokens.GreyedBright);
+            return;
+        }
+
+        string state = slot.Cooldown > 0 ? ForceTexts.T("HUD_COOLDOWN", $"{slot.Cooldown:0}") : spell.Full ? ForceTexts.T("HUD_ALL", "") : $"{spell.Cost:0}";
+        bool enabled = slot.Usable || lit;
+        string tooltip = ForceTexts.SpellName(spell) + "\n" + state + (_mode ? "" : "\n" + ForceTexts.T("HUD_MODE", "G"));
+        if (ui.Button($"slot-{i}", rect, "", selected: lit, disabled: !enabled, tooltip: tooltip)) Use(i);
+
+        var ink = enabled ? ui.Tokens.Main : ui.Tokens.GreyedBright;
+        ui.Text(HotkeyLabel(i), rect.X + pad, rect.Y + 2 * s, 9, ui.Tokens.Main);
+        ui.Text(ui.FitText(ForceTexts.Short(spell), rect.Width - 2 * pad, 11), rect.X + pad, rect.Y + 13 * s, 11, ink);
+        ui.Text(ui.FitText(state, rect.Width - 2 * pad, 9), rect.X + pad, rect.Y + 28 * s, 9, ui.Tokens.GreyedBright);
+    }
+
+    string HotkeyLabel(int slot) => _mode ? $"{slot + 1}" : "";
+
+    void DrawBook(IMeitouCanvas ui, UiRect rect)
+    {
+        string caption = BookCaption();
+        if (Button(ui, "grimoire", rect, caption, tooltip: caption)) ToggleGrimoire();
+    }
+
+    string BookCaption()
+    {
+        string key = BookKey?.Keys is { Count: > 0 } keys ? keys[0].ToString() : "Book";
+        return ForceTexts.T("HUD_GRIMOIRE", key);
+    }
+
+    #endregion
+
+    #region Native grimoire
+
+    enum GrimoireRowKind { Text, Trees, BarSlots, Spell, Brainwash, Renounce }
+
+    sealed record GrimoireRow(GrimoireRowKind Kind, string Text = "", SpellView? Spell = null, bool Lit = false, bool Dim = false);
+
+    void DrawGrimoire(MeitouHudContext ctx, IMeitouCanvas ui, UiRect rect)
+    {
+        if (View(ctx.Lead?.Id) is not { } view) return;
+
+        var rows = GrimoireRows(view);
+        float s = ui.Scale, pad = GrimoirePad * s, gap = GrimoireGap * s, rowHeight = GrimoireRowHeight * s;
+        float contentHeight = 2 * pad + rows.Count * rowHeight + MathF.Max(0, rows.Count - 1) * gap;
+        float scroll = ui.BeginScrollWell("grimoire-scroll", rect, contentHeight);
+        try
+        {
+            float barSpace = contentHeight > rect.Height + 1 ? 14 * s : 0;
+            float x = rect.X + pad, y = rect.Y + pad - scroll, width = MathF.Max(1, rect.Width - 2 * pad - barSpace);
+            foreach (var row in rows)
+            {
+                DrawGrimoireRow(ui, view, row, new UiRect(x, y, width, rowHeight), s);
+                y += rowHeight + gap;
+            }
+        }
+        finally
+        {
+            ui.EndScrollWell();
+        }
+    }
+
+    List<GrimoireRow> GrimoireRows(BarView view)
+    {
+        var rows = new List<GrimoireRow>
+        {
+            new(GrimoireRowKind.Text, PoolLine(view), Dim: true),
+            new(GrimoireRowKind.Trees),
+        };
+
+        string key = ForceConfig.KeyOf(view.Path);
+        if (view.Tree is 1 or 2)
+        {
+            float[] levels = mod.Config.PassiveLevels;
+            for (int i = 1; i <= 3; i++)
+            {
+                float value = mod.Config.Passives.GetValueOrDefault((view.Path, view.Tree, i));
+                bool on = view.Level >= levels[i - 1];
+                string text = $"{levels[i - 1]:0}: " + ForceTexts.T($"PASSIVE_{key}_{view.Tree}_{i}", $"{value:0}") +
+                    (on ? ForceTexts.T("GRIM_PASSIVE_ON") : "");
+                rows.Add(new(GrimoireRowKind.Text, text, Lit: on, Dim: !on));
+            }
+        }
+
+        rows.Add(new(GrimoireRowKind.Text, ForceTexts.T("GRIM_BAR") + "  -  " + ForceTexts.T("GRIM_HELP"), Dim: true));
+        rows.Add(new(GrimoireRowKind.BarSlots));
+        rows.Add(new(GrimoireRowKind.Text, ForceTexts.T("GRIM_ALL"), Dim: true));
+        foreach (var known in view.Known) rows.Add(new(GrimoireRowKind.Spell, Spell: known));
+        if (view.Known.Any(k => k.Spell.Kind == "brainwash"))
+            rows.Add(new(GrimoireRowKind.Brainwash, ForceTexts.T("GRIM_BRAINWASH", view.BrainwashFaction)));
+        rows.Add(new(GrimoireRowKind.Renounce, ForceTexts.T("GRIM_RENOUNCE")));
+        return rows;
+    }
+
+    void DrawGrimoireRow(IMeitouCanvas ui, BarView view, GrimoireRow row, UiRect rect, float s)
+    {
+        switch (row.Kind)
+        {
+            case GrimoireRowKind.Text:
+                var ink = row.Lit ? ui.Tokens.Good : row.Dim ? ui.Tokens.GreyedBright : ui.Tokens.Main;
+                ui.Text(ui.FitText(row.Text, rect.Width, 12), rect.X, rect.Y + 4 * s, 12, ink);
+                break;
+            case GrimoireRowKind.Trees:
+                DrawTrees(ui, view, rect, s);
+                break;
+            case GrimoireRowKind.BarSlots:
+                DrawBarSlots(ui, view, rect, s);
+                break;
+            case GrimoireRowKind.Spell:
+                if (row.Spell is { } known) DrawSpell(ui, view, known, rect, s);
+                break;
+            case GrimoireRowKind.Brainwash:
+                if (Button(ui, "brainwash", rect, row.Text)) Enqueue(new BrainwashFactionOrder(view.Id) { Tick = context.Tick });
+                break;
+            case GrimoireRowKind.Renounce:
+                if (Button(ui, "renounce", rect, row.Text)) Renounce(view);
+                break;
+        }
+    }
+
+    void DrawTrees(IMeitouCanvas ui, BarView view, UiRect rect, float s)
+    {
+        string key = ForceConfig.KeyOf(view.Path);
+        float gap = 4 * s, labelWidth = rect.Width * .46f, buttonWidth = (rect.Width - labelWidth - 2 * gap) / 2;
+        ui.Text(ui.FitText(ForceTexts.T("GRIM_PATH_PICK"), labelWidth, 11), rect.X, rect.Y + 5 * s, 11, ui.Tokens.GreyedBright);
+        for (int tree = 1; tree <= 2; tree++)
+        {
+            var button = new UiRect(rect.X + labelWidth + gap + (tree - 1) * (buttonWidth + gap), rect.Y, buttonWidth, rect.Height);
+            if (Button(ui, $"tree-{tree}", button, ForceTexts.T($"PATH_{key}_{tree}"), selected: view.Tree == tree))
+                Enqueue(new TreeOrder(view.Id, tree) { Tick = context.Tick });
+        }
+    }
+
+    void DrawBarSlots(IMeitouCanvas ui, BarView view, UiRect rect, float s)
+    {
+        if (view.Slots.Count == 0) return;
+
+        float gap = 4 * s, width = MathF.Max(1, (rect.Width - (view.Slots.Count - 1) * gap) / view.Slots.Count);
+        for (int i = 0; i < view.Slots.Count; i++)
+        {
+            string name = view.Slots[i].Spell is { } spell ? ForceTexts.Short(spell) : ForceTexts.T("GRIM_EMPTY");
+            var button = new UiRect(rect.X + i * (width + gap), rect.Y, width, rect.Height);
+            string tooltip = view.Slots[i].Spell is { } slotSpell ? ForceTexts.SpellName(slotSpell) : ForceTexts.T("GRIM_EMPTY");
+            if (Button(ui, $"grim-slot-{i}", button, $"Slot {i + 1}: {name}", selected: _grimSlot == i, tooltip: tooltip)) _grimSlot = i;
+        }
+    }
+
+    void DrawSpell(IMeitouCanvas ui, BarView view, SpellView known, UiRect rect, float s)
+    {
+        var spell = known.Spell;
+        float gap = 4 * s, putWidth = rect.Width * .46f, autoWidth = rect.Width * .24f;
+        float costWidth = MathF.Max(1, rect.Width - putWidth - autoWidth - 2 * gap);
+        string needs = known.Learned ? "" : "  (" + ForceTexts.T("GRIM_NEEDS", $"{spell.Level:0}",
+            view.Path == ForcePath.Hunter ? "Crossbows" : ForceTexts.T("STAT_FORCE")) + ")";
+        string times = ForceTexts.T("GRIM_TIMES", $"{spell.CastTime:0}", $"{spell.Cooldown:0}");
+
+        var put = new UiRect(rect.X, rect.Y, putWidth, rect.Height);
+        string putText = ForceTexts.SpellName(spell) + needs;
+        if (Button(ui, $"spell-{spell.Number}-put", put, putText, disabled: !known.Learned, tooltip: putText))
+            Enqueue(new BarOrder(view.Id, _grimSlot, spell.Number) { Tick = context.Tick });
+
+        string cost = (spell.Full ? ForceTexts.T("HUD_ALL", "") : $"{spell.Cost:0}") + times;
+        ui.Text(ui.FitText(cost, costWidth, 11), rect.X + putWidth + gap, rect.Y + 5 * s, 11, ui.Tokens.GreyedBright);
+
+        bool auto = view.Auto.Contains(spell.Number);
+        var autoButton = new UiRect(rect.X + putWidth + gap + costWidth + gap, rect.Y, autoWidth, rect.Height);
+        string autoText = auto ? ForceTexts.T("GRIM_AUTO_ON") : ForceTexts.T("GRIM_AUTO_OFF");
+        if (Button(ui, $"spell-{spell.Number}-auto", autoButton, autoText, selected: auto, disabled: !known.Learned, tooltip: autoText))
+            Enqueue(new AutoOrder(view.Id, spell.Number, !auto) { Tick = context.Tick });
+    }
+
+    static bool Button(IMeitouCanvas ui, string id, UiRect rect, string text, bool selected = false, bool disabled = false, string? tooltip = null) =>
+        ui.Button(id, rect, ui.FitText(text, MathF.Max(0, rect.Width - 8 * ui.Scale), uppercase: true), selected, false, disabled, tooltip);
+
+    static Vector4 ContrastInk(Vector4 background, Vector4 darkInk, Vector4 lightInk)
+    {
+        float luminance = background.X * .299f + background.Y * .587f + background.Z * .114f;
+        return luminance > .45f ? darkInk : lightInk;
+    }
+
+    #endregion
 
     string PoolLine(BarView v)
     {
@@ -197,122 +415,4 @@ sealed class ForceUi(ForceAwakeningMod mod, ModContext context) : IUiExtension
             _ => ForceTexts.T("HUD_FORCE", pool, max, level),
         };
     }
-
-    UiNode Bar(UiFrameContext frame, BarView view)
-    {
-        float slotWidth = Math.Clamp((frame.Viewport.Width - 36) / 6, 48, SlotWidth);
-        float width = slotWidth * 6 + 7 * 4, height = Line + 48 + 12;
-        var bar = new UiNode("force-bar")
-        {
-            Placement = new(width, height, Left: (frame.Viewport.Width - width) / 2, Top: Math.Clamp(frame.Viewport.Height - mod.Config.HudBottom - height, 0, Math.Max(0, frame.Viewport.Height - height))),
-            Style = _styles.Panel, Flow = UiFlow.Column, Padding = 4, Gap = 2,
-        };
-        string head = $"{view.Name}  -  {PoolLine(view)}" + (_mode ? "   " + ForceTexts.T("HUD_MODE", "G") : "");
-        bar.Children.Add(Label("force-bar-head", head, UiLength.Fill, _styles.Text));
-
-        var row = Row("force-bar-row", 48);
-        for (int i = 0; i < view.Slots.Count; i++) row.Children.Add(SlotButton(view, i, slotWidth));
-        row.Children.Add(Button("force-bar-grim", BookKey?.Keys is { Count: > 0 } keys ? keys[0].ToString() : "Book", slotWidth, 48, _grimoire, "", true, false));
-        bar.Children.Add(row);
-        return bar;
-    }
-
-    UiNode SlotButton(BarView view, int i, float slotWidth)
-    {
-        var slot = view.Slots[i];
-        if (slot.Spell is not { } spell) return Button($"force-slot-{i}", $"{i + 1}\n" + ForceTexts.T("GRIM_EMPTY"), slotWidth, 48, "", "", false, false);
-
-        string state = slot.Cooldown > 0 ? ForceTexts.T("HUD_COOLDOWN", $"{slot.Cooldown:0}") : spell.Full ? ForceTexts.T("HUD_ALL", "") : $"{spell.Cost:0}";
-        bool lit = _armed.Slot == i && _armed.Caster == view.Id;
-        return Button($"force-slot-{i}", $"{i + 1}  {ForceTexts.Short(spell)}\n{state}", slotWidth, 48, _slot, $"{i}", slot.Usable || lit, lit);
-    }
-
-    UiNode Grimoire(UiFrameContext frame, BarView view)
-    {
-        const float width = 640;
-        var lines = new List<UiNode>();
-        var head = Row("force-grim-head", Line);
-        head.Children.Add(Label("force-grim-title", ForceTexts.T("GRIM_TITLE", view.Name, ForceTexts.PathName(view.Path)), width - 90, _styles.Text));
-        head.Children.Add(Button("force-grim-close", "X", 70, Line, _close, "", true, false));
-        lines.Add(head);
-        lines.Add(Label("force-grim-pool", PoolLine(view), UiLength.Fill, _styles.Dim));
-        lines.AddRange(Trees(view));
-        lines.Add(Label("force-grim-bar", ForceTexts.T("GRIM_BAR") + "  -  " + ForceTexts.T("GRIM_HELP"), UiLength.Fill, _styles.Dim));
-        lines.Add(BarSlots(view));
-        lines.Add(Label("force-grim-all", ForceTexts.T("GRIM_ALL"), UiLength.Fill, _styles.Dim));
-        lines.AddRange(view.Known.Select(k => SpellRow(view, k)));
-        if (view.Known.Any(k => k.Spell.Kind == "brainwash"))
-            lines.Add(Button("force-grim-faction", ForceTexts.T("GRIM_BRAINWASH", view.BrainwashFaction), 300, Line, _faction, "", true, false));
-        lines.Add(Button("force-grim-renounce", ForceTexts.T("GRIM_RENOUNCE"), 200, Line, _renounce, "", true, false));
-
-        float height = 16 + lines.Count * (Line + 2);
-        var window = new UiNode("force-grim", height > frame.Viewport.Height - 100 ? UiNodeKind.ScrollView : UiNodeKind.Panel)
-        {
-            Placement = new(width, Math.Min(height, frame.Viewport.Height - 100), Left: (frame.Viewport.Width - width) / 2, Top: 90), Style = _styles.Panel, Flow = UiFlow.Column,
-            Padding = 6, Gap = 2,
-        };
-        window.Children.AddRange(lines);
-        return window;
-    }
-
-    /// <summary>The two specializations (a button each, the chosen one lit) and the chosen tree's three passives.</summary>
-    IEnumerable<UiNode> Trees(BarView view)
-    {
-        string key = ForceConfig.KeyOf(view.Path);
-        var row = Row("force-grim-trees", Line);
-        row.Children.Add(Label("force-grim-pick", ForceTexts.T("GRIM_PATH_PICK"), 300, _styles.Dim));
-        for (int tree = 1; tree <= 2; tree++)
-            row.Children.Add(Button($"force-tree-{tree}", ForceTexts.T($"PATH_{key}_{tree}"), 150, Line, _tree, $"{tree}", true, view.Tree == tree));
-        yield return row;
-        if (view.Tree is not (1 or 2)) yield break;
-
-        float[] levels = mod.Config.PassiveLevels;
-        for (int i = 1; i <= 3; i++)
-        {
-            float value = mod.Config.Passives.GetValueOrDefault((view.Path, view.Tree, i));
-            bool on = view.Level >= levels[i - 1];
-            string text = $"{levels[i - 1]:0}: " + ForceTexts.T($"PASSIVE_{key}_{view.Tree}_{i}", $"{value:0}") + (on ? ForceTexts.T("GRIM_PASSIVE_ON") : "");
-            yield return Label($"force-passive-{i}", text, UiLength.Fill, on ? _styles.Text : _styles.Dim);
-        }
-    }
-
-    UiNode BarSlots(BarView view)
-    {
-        var row = Row("force-grim-slots", Line);
-        for (int i = 0; i < view.Slots.Count; i++)
-        {
-            string name = view.Slots[i].Spell is { } s ? ForceTexts.Short(s) : ForceTexts.T("GRIM_EMPTY");
-            row.Children.Add(Button($"force-grim-slot-{i}", $"{i + 1}: {name}", SlotWidth, Line, _pick, $"{i}", true, _grimSlot == i));
-        }
-
-        return row;
-    }
-
-    UiNode SpellRow(BarView view, SpellView known)
-    {
-        var s = known.Spell;
-        var row = Row($"force-spell-{s.Number}", Line);
-        string needs = known.Learned ? "" : "  (" + ForceTexts.T("GRIM_NEEDS", $"{s.Level:0}", view.Path == ForcePath.Hunter ? "Crossbows" : ForceTexts.T("STAT_FORCE")) + ")";
-        string times = ForceTexts.T("GRIM_TIMES", $"{s.CastTime:0}", $"{s.Cooldown:0}");
-        row.Children.Add(Button($"force-spell-{s.Number}-put", ForceTexts.SpellName(s) + needs, 260, Line, _place, $"{s.Number}", known.Learned, false));
-        row.Children.Add(Label($"force-spell-{s.Number}-cost", (s.Full ? ForceTexts.T("HUD_ALL", "") : $"{s.Cost:0}") + times, 250, _styles.Dim));
-        bool auto = view.Auto.Contains(s.Number);
-        row.Children.Add(Button($"force-spell-{s.Number}-auto", auto ? ForceTexts.T("GRIM_AUTO_ON") : ForceTexts.T("GRIM_AUTO_OFF"), 110, Line, _auto,
-            $"{s.Number}", known.Learned, auto));
-        return row;
-    }
-
-    static UiNode Row(string id, float height) => new(id) { Placement = new(UiLength.Fill, height), Flow = UiFlow.Row, Gap = 4, Pickable = false };
-
-    static UiNode Label(string id, string text, UiLength width, string style) =>
-        new(id, UiNodeKind.Label) { Placement = new(width, Line), Text = text, Style = style };
-
-    UiNode Button(string id, string text, float width, float height, string action, string argument, bool enabled, bool lit) =>
-        new(id, UiNodeKind.Button)
-        {
-            Placement = new(width, height), Text = text, Style = lit ? _styles.Lit : _styles.Button, Action = enabled ? action : "", Argument = argument,
-            Enabled = enabled,
-        };
-
-    #endregion
 }

@@ -1,3 +1,25 @@
+ForceAwakening 1.0.6 - MeitouClient 0.60.0
+- Make the hotbar and grimoire windows draggable by their headers. Review title and status text colors for contrast on dark plates, parchment, and the green/yellow skill-mode indicator.
+
+ForceAwakening 1.1.4 - MeitouClient 0.60.0
+- Make the clickable skill-mode indicator more noticeable with green ON and yellow OFF states and an On/Off (G) caption.
+
+ForceAwakening 1.1.3 - MeitouClient 0.60.0
+- Restore the previous single-column grimoire layout while retaining the compact hotbar and clickable G ON/OFF indicator.
+
+ForceAwakening 1.1.2 - MeitouClient 0.60.0
+- Make the clickable G skill-mode indicator show ON or OFF explicitly; hotkey numbers remain hidden outside skill mode.
+
+ForceAwakening 1.1.1 - MeitouClient 0.60.0
+- Compact the native hotbar and grimoire layouts. Add a visible G skill-mode button and show 1-5 ability badges only while skill mode is active.
+
+ForceAwakening 1.1.0 - MeitouClient 0.60.0
+- Move the skill bar and grimoire to Meitou's native HUD dock and window APIs. Use a top-right dock position, fitted controls, HUD hiding, and a scrollable grimoire that closes with the HUD.
+
+Packaging update: source archive moved to https://github.com/dxseba/Meitou-ForceAwakening/releases/tag/v1.0.5 and license files grouped under Licenses/Meitou-ForceAwakening/. No gameplay changes.
+
+RU beta 4 - Russian interface and messages (beta). Select Russian in the Meitou launcher and restart. English fallback for untranslated text. Includes source code. AI-assisted translation.
+
 ForceAwakening 1.0.5 - MeitouClient 0.59.2
 - Preserve above-cap health when healing. Scale Battle Meditation and Smuggler's Luck bonuses with ability power and replace previous bonuses on recast.
 
